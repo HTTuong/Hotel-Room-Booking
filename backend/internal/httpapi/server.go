@@ -15,9 +15,11 @@ import (
 // implicitly (Go has no "implements" keyword), and tests use an in-memory fake,
 // so handlers can be tested without a database.
 type Store interface {
-	AvailableRooms(ctx context.Context, stay booking.Stay) ([]booking.Room, error)
+	AvailableRooms(ctx context.Context, f booking.RoomFilter) ([]booking.Room, error)
+	RoomCalendar(ctx context.Context, roomID int64, window booking.Stay) ([]booking.Stay, error)
 	CreateBooking(ctx context.Context, nb booking.NewBooking) (booking.Booking, error)
-	CancelBooking(ctx context.Context, id int64) error
+	GetBooking(ctx context.Context, ref string) (booking.Booking, error)
+	CancelBooking(ctx context.Context, ref string) error
 	Ping(ctx context.Context) error
 }
 
@@ -53,9 +55,11 @@ func NewServer(store Store, log *slog.Logger, opts ...Option) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /rooms/available", s.availableRooms)
+	mux.HandleFunc("GET /rooms/{id}/calendar", s.roomCalendar)
 	mux.HandleFunc("POST /bookings", s.createBooking)
-	mux.HandleFunc("DELETE /bookings/{id}", s.cancelBooking)
+	mux.HandleFunc("GET /bookings/{ref}", s.getBooking)
+	mux.HandleFunc("DELETE /bookings/{ref}", s.cancelBooking)
 
 	// Outermost middleware runs first.
-	return s.recoverPanic(s.logRequests(s.withTimeout(mux)))
+	return s.recoverPanic(s.logRequests(securityHeaders(s.withTimeout(mux))))
 }

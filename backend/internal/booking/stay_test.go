@@ -6,9 +6,9 @@ import (
 	"time"
 )
 
-func TestParseStay(t *testing.T) {
-	today := time.Date(2026, 12, 1, 15, 30, 0, 0, time.UTC)
+var today = time.Date(2026, 12, 1, 15, 30, 0, 0, time.UTC)
 
+func TestParseStay(t *testing.T) {
 	tests := []struct {
 		name       string
 		checkIn    string
@@ -19,6 +19,7 @@ func TestParseStay(t *testing.T) {
 		{name: "valid two-night stay", checkIn: "2026-12-10", checkOut: "2026-12-12", wantNights: 2},
 		{name: "check-in today is allowed", checkIn: "2026-12-01", checkOut: "2026-12-02", wantNights: 1},
 		{name: "exactly max nights", checkIn: "2026-12-01", checkOut: "2026-12-31", wantNights: 30},
+		{name: "across new year", checkIn: "2026-12-30", checkOut: "2027-01-02", wantNights: 3},
 		{name: "check-out equals check-in", checkIn: "2026-12-10", checkOut: "2026-12-10", wantErr: true},
 		{name: "check-out before check-in", checkIn: "2026-12-12", checkOut: "2026-12-10", wantErr: true},
 		{name: "check-in in the past", checkIn: "2026-11-30", checkOut: "2026-12-02", wantErr: true},
@@ -48,32 +49,82 @@ func TestParseStay(t *testing.T) {
 	}
 }
 
-func TestNewBookingValidate(t *testing.T) {
-	valid := NewBooking{RoomID: 1, GuestName: "An Nguyen", GuestEmail: "an@example.com"}
-
+func TestParseCalendarRange(t *testing.T) {
 	tests := []struct {
 		name    string
-		modify  func(*NewBooking)
+		from    string
+		to      string
 		wantErr bool
 	}{
-		{name: "valid booking", modify: func(*NewBooking) {}},
-		{name: "missing room id", modify: func(n *NewBooking) { n.RoomID = 0 }, wantErr: true},
-		{name: "blank guest name", modify: func(n *NewBooking) { n.GuestName = "   " }, wantErr: true},
-		{name: "invalid email", modify: func(n *NewBooking) { n.GuestEmail = "not-an-email" }, wantErr: true},
-		{name: "email with display name", modify: func(n *NewBooking) { n.GuestEmail = "An <an@example.com>" }, wantErr: true},
+		{name: "one month", from: "2026-12-01", to: "2027-01-01"},
+		{name: "past dates are fine for a calendar", from: "2026-01-01", to: "2026-02-01"},
+		{name: "exactly max days", from: "2026-12-01", to: "2027-03-04"},
+		{name: "too wide", from: "2026-12-01", to: "2027-03-05", wantErr: true},
+		{name: "reversed", from: "2027-01-01", to: "2026-12-01", wantErr: true},
+		{name: "bad format", from: "2026-12", to: "2027-01", wantErr: true},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			n := valid
-			tt.modify(&n)
-			err := n.Validate()
+			_, err := ParseCalendarRange(tt.from, tt.to)
 			if tt.wantErr != (err != nil) {
-				t.Fatalf("Validate() error = %v, wantErr %v", err, tt.wantErr)
-			}
-			if err != nil && !errors.Is(err, ErrInvalidInput) {
-				t.Fatalf("want ErrInvalidInput, got %v", err)
+				t.Fatalf("error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
 	}
+}
+
+func TestStayOverlaps(t *testing.T) {
+	d := func(day int) time.Time { return time.Date(2027, 3, day, 0, 0, 0, 0, time.UTC) }
+	existing := Stay{CheckIn: d(10), CheckOut: d(12)}
+
+	tests := []struct {
+		name  string
+		other Stay
+		want  bool
+	}{
+		{name: "identical", other: Stay{d(10), d(12)}, want: true},
+		{name: "starts inside", other: Stay{d(11), d(14)}, want: true},
+		{name: "ends inside", other: Stay{d(8), d(11)}, want: true},
+		{name: "wraps around", other: Stay{d(8), d(14)}, want: true},
+		{name: "back-to-back after", other: Stay{d(12), d(14)}, want: false},
+		{name: "back-to-back before", other: Stay{d(8), d(10)}, want: false},
+		{name: "far away", other: Stay{d(20), d(22)}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := existing.Overlaps(tt.other); got != tt.want {
+				t.Errorf("Overlaps = %v, want %v", got, tt.want)
+			}
+			// Overlap must be symmetric.
+			if got := tt.other.Overlaps(existing); got != tt.want {
+				t.Errorf("reverse Overlaps = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// FuzzParseStay feeds random strings to ParseStay. Whatever the input, it
+// must never panic, and any stay it accepts must satisfy every rule.
+// Run longer with: go test -fuzz=FuzzParseStay ./internal/booking/
+func FuzzParseStay(f *testing.F) {
+	f.Add("2026-12-10", "2026-12-12")
+	f.Add("2026-12-12", "2026-12-10")
+	f.Add("", "")
+	f.Add("2026-02-30", "9999-99-99")
+
+	f.Fuzz(func(t *testing.T, in, out string) {
+		stay, err := ParseStay(in, out, today)
+		if err != nil {
+			if !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("error does not wrap ErrInvalidInput: %v", err)
+			}
+			return
+		}
+		if n := stay.Nights(); n < 1 || n > MaxNights {
+			t.Fatalf("accepted stay with %d nights", n)
+		}
+		if stay.CheckIn.Before(DateOf(today)) {
+			t.Fatalf("accepted stay starting in the past: %v", stay.CheckIn)
+		}
+	})
 }

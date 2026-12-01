@@ -8,9 +8,12 @@ services:
     ports:
       - "5433:5432" # 5433 on the host so it does not clash with a local Postgres
     volumes:
+      # Runs once, on an empty data volume, in file-name order.
+      # After adding a migration: docker compose down -v && docker compose up --build
       - ./backend/migrations/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
-      - ./backend/seed/seed.sql:/docker-entrypoint-initdb.d/002_seed.sql:ro
-      - ./scripts/create-test-db.sql:/docker-entrypoint-initdb.d/003_test_db.sql:ro
+      - ./backend/migrations/002_reference_guests_amenities.sql:/docker-entrypoint-initdb.d/002_reference_guests_amenities.sql:ro
+      - ./backend/seed/010_seed.sql:/docker-entrypoint-initdb.d/010_seed.sql:ro
+      - ./scripts/create-test-db.sql:/docker-entrypoint-initdb.d/020_test_db.sql:ro
       - pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U booking -d booking"]

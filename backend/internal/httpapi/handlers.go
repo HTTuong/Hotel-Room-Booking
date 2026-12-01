@@ -16,18 +16,23 @@ import (
 // ---- JSON shapes ----
 
 type roomJSON struct {
-	ID                 int64  `json:"id"`
-	Number             string `json:"number"`
-	Type               string `json:"type"`
-	Capacity           int    `json:"capacity"`
-	PricePerNightCents int    `json:"price_per_night_cents"`
+	ID                 int64    `json:"id"`
+	Number             string   `json:"number"`
+	Type               string   `json:"type"`
+	Capacity           int      `json:"capacity"`
+	PricePerNightCents int      `json:"price_per_night_cents"`
+	Description        string   `json:"description"`
+	Amenities          []string `json:"amenities"`
 }
 
 type bookingJSON struct {
-	ID         int64     `json:"id"`
+	Reference  string    `json:"reference"`
 	RoomID     int64     `json:"room_id"`
+	RoomNumber string    `json:"room_number"`
+	RoomType   string    `json:"room_type"`
 	GuestName  string    `json:"guest_name"`
 	GuestEmail string    `json:"guest_email"`
+	Guests     int       `json:"guests"`
 	CheckIn    string    `json:"check_in"`
 	CheckOut   string    `json:"check_out"`
 	Nights     int       `json:"nights"`
@@ -36,10 +41,23 @@ type bookingJSON struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+type rangeJSON struct {
+	CheckIn  string `json:"check_in"`
+	CheckOut string `json:"check_out"`
+}
+
+type calendarJSON struct {
+	RoomID int64       `json:"room_id"`
+	From   string      `json:"from"`
+	To     string      `json:"to"`
+	Booked []rangeJSON `json:"booked"`
+}
+
 type createBookingRequest struct {
 	RoomID     int64  `json:"room_id"`
 	GuestName  string `json:"guest_name"`
 	GuestEmail string `json:"guest_email"`
+	Guests     *int   `json:"guests"` // optional, defaults to 1
 	CheckIn    string `json:"check_in"`
 	CheckOut   string `json:"check_out"`
 }
@@ -66,13 +84,13 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) availableRooms(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	stay, err := booking.ParseStay(q.Get("from"), q.Get("to"), s.now())
+	filter, err := booking.ParseRoomFilter(q.Get("from"), q.Get("to"), q.Get("guests"), q.Get("type"), s.now())
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
 
-	rooms, err := s.store.AvailableRooms(r.Context(), stay)
+	rooms, err := s.store.AvailableRooms(r.Context(), filter)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -80,7 +98,39 @@ func (s *Server) availableRooms(w http.ResponseWriter, r *http.Request) {
 
 	out := make([]roomJSON, 0, len(rooms)) // non-nil, so JSON is [] not null
 	for _, rm := range rooms {
-		out = append(out, roomJSON(rm))
+		out = append(out, toRoomJSON(rm))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) roomCalendar(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		s.writeError(w, r, fmt.Errorf("%w: room id must be a positive number", booking.ErrInvalidInput))
+		return
+	}
+	window, err := booking.ParseCalendarRange(r.URL.Query().Get("from"), r.URL.Query().Get("to"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+
+	stays, err := s.store.RoomCalendar(r.Context(), id, window)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	out := calendarJSON{
+		RoomID: id,
+		From:   window.CheckIn.Format(booking.DateLayout),
+		To:     window.CheckOut.Format(booking.DateLayout),
+		Booked: make([]rangeJSON, 0, len(stays)),
+	}
+	for _, st := range stays {
+		out.Booked = append(out.Booked, rangeJSON{
+			CheckIn:  st.CheckIn.Format(booking.DateLayout),
+			CheckOut: st.CheckOut.Format(booking.DateLayout),
+		})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -97,7 +147,13 @@ func (s *Server) createBooking(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	nb := booking.NewBooking{RoomID: req.RoomID, GuestName: req.GuestName, GuestEmail: req.GuestEmail, Stay: stay}
+	guests := 1
+	if req.Guests != nil {
+		guests = *req.Guests
+	}
+	nb := booking.NewBooking{
+		RoomID: req.RoomID, GuestName: req.GuestName, GuestEmail: req.GuestEmail, Guests: guests, Stay: stay,
+	}
 	if err := nb.Validate(); err != nil {
 		s.writeError(w, r, err)
 		return
@@ -108,31 +164,62 @@ func (s *Server) createBooking(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	w.Header().Set("Location", fmt.Sprintf("/bookings/%d", b.ID))
+	w.Header().Set("Location", "/bookings/"+b.Reference)
 	writeJSON(w, http.StatusCreated, toBookingJSON(b))
 }
 
-func (s *Server) cancelBooking(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || id <= 0 {
-		s.writeError(w, r, fmt.Errorf("%w: booking id must be a positive number", booking.ErrInvalidInput))
+func (s *Server) getBooking(w http.ResponseWriter, r *http.Request) {
+	ref, ok := booking.NormalizeReference(r.PathValue("ref"))
+	if !ok {
+		s.writeError(w, r, errBadReference)
 		return
 	}
-	if err := s.store.CancelBooking(r.Context(), id); err != nil {
+	b, err := s.store.GetBooking(r.Context(), ref)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toBookingJSON(b))
+}
+
+func (s *Server) cancelBooking(w http.ResponseWriter, r *http.Request) {
+	ref, ok := booking.NormalizeReference(r.PathValue("ref"))
+	if !ok {
+		s.writeError(w, r, errBadReference)
+		return
+	}
+	if err := s.store.CancelBooking(r.Context(), ref); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
+var errBadReference = fmt.Errorf("%w: a booking reference has %d letters and digits, like K7MPQ2XA",
+	booking.ErrInvalidInput, booking.ReferenceLength)
+
 // ---- helpers ----
+
+func toRoomJSON(r booking.Room) roomJSON {
+	amenities := r.Amenities
+	if amenities == nil {
+		amenities = []string{}
+	}
+	return roomJSON{
+		ID: r.ID, Number: r.Number, Type: r.Type, Capacity: r.Capacity,
+		PricePerNightCents: r.PricePerNightCents, Description: r.Description, Amenities: amenities,
+	}
+}
 
 func toBookingJSON(b booking.Booking) bookingJSON {
 	return bookingJSON{
-		ID:         b.ID,
+		Reference:  b.Reference,
 		RoomID:     b.RoomID,
+		RoomNumber: b.RoomNumber,
+		RoomType:   b.RoomType,
 		GuestName:  b.GuestName,
 		GuestEmail: b.GuestEmail,
+		Guests:     b.Guests,
 		CheckIn:    b.Stay.CheckIn.Format(booking.DateLayout),
 		CheckOut:   b.Stay.CheckOut.Format(booking.DateLayout),
 		Nights:     b.Stay.Nights(),
@@ -172,6 +259,8 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		status, code = http.StatusNotFound, "room_not_found"
 	case errors.Is(err, booking.ErrBookingNotFound):
 		status, code = http.StatusNotFound, "booking_not_found"
+	case errors.Is(err, booking.ErrCapacityExceeded):
+		status, code = http.StatusUnprocessableEntity, "capacity_exceeded"
 	case errors.Is(err, booking.ErrRoomUnavailable):
 		status, code = http.StatusConflict, "room_unavailable"
 		msg = "This room was just booked by someone else for these dates."
