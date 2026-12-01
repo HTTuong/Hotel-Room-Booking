@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/HTTuong/Hotel-Room-Booking/actions/workflows/ci.yml/badge.svg)](https://github.com/HTTuong/Hotel-Room-Booking/actions/workflows/ci.yml)
 
-A hotel room booking system: a **Go** REST API on **PostgreSQL**, with a **React** web app to search rooms, check a room's calendar, book, and manage bookings.
+A hotel room booking system: a **Go** REST API on **PostgreSQL**, with a **React** web app to search rooms, check a room's calendar, book, manage bookings, and a **staff dashboard** for occupancy and revenue. Light and dark mode.
 
 The main feature: **a room can never be double-booked**, even when many people book the same room for the same dates at the same moment. PostgreSQL enforces this rule, and a test that fires **50 concurrent bookings** at one room shows that exactly one of them succeeds.
 
@@ -16,6 +16,14 @@ The main feature: **a room can never be double-booked**, even when many people b
 |---|---|
 | ![My bookings](docs/my-bookings.png) | <img src="docs/mobile.png" width="260" alt="Mobile layout"> |
 
+**Staff dashboard** (light and dark):
+
+![Dashboard](docs/dashboard.png)
+
+| Dark mode dashboard | Dark mode search |
+|---|---|
+| ![Dashboard dark](docs/dashboard-dark.png) | ![Search dark](docs/search-dark.png) |
+
 ## Features
 
 **For guests**
@@ -26,12 +34,21 @@ The main feature: **a room can never be double-booked**, even when many people b
 - **Find a booking** by reference, and **cancel** it (with a confirm step); the room is released instantly
 - **My bookings:** bookings made in this browser, kept between visits
 - Clear messages when someone else books the room first (`409`), when input is invalid, or when the server is unreachable
-- Responsive layout, keyboard-friendly modal dialog, reduced-motion support
+- Responsive layout, keyboard-friendly modal dialog, reduced-motion support, **light/dark mode** (remembered, follows the system by default)
+
+**For hotel staff**
+- **Dashboard** behind an admin token: occupancy %, revenue, bookings and cancellations, average stay
+- **Rooms occupied per night** chart and **occupancy by room** chart, both with hover tooltips and a table view
+- **Upcoming arrivals** with guest details, and a 7 / 30 / 90-day range switch
 
 **Under the hood**
 - **Double-booking prevention** with a PostgreSQL exclusion constraint, plus a per-room row lock
 - **Unguessable references:** 8 random characters from `crypto/rand`. Numeric ids are not exposed, so nobody can cancel someone else's booking by trying `1, 2, 3…`. A collision on the random code is detected and retried.
 - **Capacity check:** a booking for more guests than the room fits gets `422`
+- **Rate limiting** per client IP on booking, lookup and cancel (`429` + `Retry-After`): a hand-written token bucket with a cleanup goroutine. It also makes guessing booking references impractical.
+- **Consistent dashboard numbers:** all stats queries run in one `REPEATABLE READ, READ ONLY` transaction, so they see the same snapshot
+- **Admin token** checked with `crypto/subtle.ConstantTimeCompare`; admin endpoints answer `404` when no token is configured
+- **Request IDs** (`X-Request-ID`) in every response and log line
 - **Per-request timeout** (`504`), panic recovery (`500` without leaking details), graceful shutdown, structured JSON logs, security headers
 
 ## Tech stack
@@ -53,6 +70,7 @@ docker compose up --build
 
 - Web app: http://localhost:3000
 - API: http://localhost:8080
+- Dashboard token (demo): `demo-admin-token`, set by `ADMIN_TOKEN` in `docker-compose.yml`
 
 The database starts with 10 sample rooms. After pulling a new migration, recreate the database with `docker compose down -v && docker compose up --build`.
 
@@ -86,6 +104,9 @@ curl -X DELETE localhost:8080/bookings/K7MPQ2XA       # cancel → 204
 | `POST` | `/bookings` | `201` booking + `Location` header | `400`, `404` room, `409` room taken, `422` too many guests |
 | `GET` | `/bookings/{reference}` | `200` booking | `400`, `404` |
 | `DELETE` | `/bookings/{reference}` | `204` | `400`, `404` not found or already cancelled |
+| `GET` | `/admin/stats[?from&to]` | `200` dashboard numbers (default: next 30 days) | `401` bad token, `404` admin disabled |
+
+`POST /bookings` and `GET`/`DELETE /bookings/{reference}` are rate limited per client IP (`429` with `Retry-After`).
 
 Errors always have the same shape: `{"error": {"code": "...", "message": "..."}}`. References are case-insensitive.
 
@@ -125,14 +146,15 @@ On top of that, `CreateBooking` locks the room's row (`SELECT ... FOR UPDATE`) i
 
 ## Tests
 
-**164 test cases**, all passing locally and in CI.
+**197 test cases**, all passing locally and in CI.
 
 | Layer | Where | Cases | What it covers |
 |---|---|---|---|
 | Domain rules | `backend/internal/booking` | 53 | Date and filter parsing, overlap rules, guest validation, reference generation and format, **fuzz test** (`FuzzParseStay`), runnable **examples** |
-| HTTP handlers | `backend/internal/httpapi` | 46 | Every endpoint and status code, routing (405/404), security headers, **panic recovery**, **request timeout → 504**, 50 parallel requests. Uses `httptest` and an in-memory fake store, no database |
-| Database (integration) | `backend/internal/postgres` | 23 | Overlap rules, capacity, price, search filters, calendar, cancel, reference **collision retry**, the constraint rejecting **raw SQL**, and the concurrency tests below |
-| Frontend | `frontend/src` | 42 | Date/price helpers, API client errors, search bar validation, calendar, cancel confirmation, and full flows (search, sort, filter, book, lost race, cancel, look up) against a fake API |
+| HTTP handlers | `backend/internal/httpapi` | 60 | Every endpoint and status code, routing (405/404), security headers, **panic recovery**, **request timeout → 504**, 50 parallel requests, **admin auth** (6 cases), **rate limiting** incl. a spoofed `X-Real-IP`, request IDs. Uses `httptest` and an in-memory fake store, no database |
+| Rate limiter | `backend/internal/ratelimit` | 9 | Token bucket with a fake clock (burst, refill, cap, per-client), `Retry-After`, cleanup, **no goroutine leak** on cancel, 100 concurrent callers |
+| Database (integration) | `backend/internal/postgres` | 25 | Overlap rules, capacity, price, search filters, calendar, cancel, reference **collision retry**, the constraint rejecting **raw SQL**, **dashboard stats** (pro-rated revenue across the window edges), and the concurrency tests below |
+| Frontend | `frontend/src` | 50 | Date/price helpers, API client errors, search bar validation, calendar, cancel confirmation, dashboard sign-in / ranges / charts / table view, theme toggle, and full flows (search, sort, filter, book, lost race, cancel, look up) against a fake API |
 
 The headline tests, from the CI log:
 
@@ -173,12 +195,14 @@ backend/
   cmd/api/main.go          config, DB pool, HTTP server, graceful shutdown
   internal/booking/        domain: types, sentinel errors, validation, references (no HTTP, no SQL)
   internal/httpapi/        routes, handlers, middleware, Store interface
-  internal/postgres/       Store implementation with pgx
+  internal/postgres/       Store implementation with pgx, dashboard stats
+  internal/ratelimit/      per-client token-bucket rate limiter
   migrations/              001 schema + exclusion constraint, 002 references/guests/amenities
   seed/                    sample rooms
 frontend/
   src/api.ts               typed API client
-  src/components/          SearchBar, RoomCard, AvailabilityCalendar, BookingDialog, BookingTicket, ManageBooking, Toasts
+  src/components/          SearchBar, RoomCard, AvailabilityCalendar, BookingDialog, BookingTicket, ManageBooking,
+                           Dashboard, Charts, ThemeToggle, Toasts
   src/lib/                 date, money and storage helpers
   src/test/fakeApi.ts      in-memory fake of the Go API for UI tests
 .github/workflows/ci.yml   CI pipeline
@@ -195,8 +219,7 @@ cd frontend && npm install && npm run dev   # http://localhost:5173, proxies /ap
 
 ## Out of scope / future work
 
-- Accounts and login (the booking reference is the only credential), payments
+- Guest accounts and login (the booking reference is the only credential), staff accounts instead of one shared admin token, payments
 - Emails with the booking confirmation
 - Admin screens to manage rooms and prices
-- Rate limiting on reference lookups
 - Timezones: "today" is computed in UTC

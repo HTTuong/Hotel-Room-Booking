@@ -191,3 +191,19 @@ It points to the exact lines: one goroutine reads the bookings map while another
 
 > **Q: How do you make booking references safe?**
 > Numeric ids are guessable, so the public API uses an 8-character code from `crypto/rand` (not `math/rand`, which is predictable). The alphabet has 32 characters, so `byte % 32` is unbiased, and it leaves out 0/O and 1/I. A unique constraint catches the rare collision; the store retries with a new code up to 3 times. A test forces the collision with a fake generator.
+
+---
+
+## Bonus: more Go in the newer features
+
+| Feature | Where | Go idea |
+|---|---|---|
+| **Rate limiter** | [ratelimit.go](backend/internal/ratelimit/ratelimit.go) | A `map` guarded by a `sync.Mutex`; a clock passed in as `func() time.Time` so tests never sleep; a background goroutine (`RunCleanup`) with `time.Ticker` + `select` that **stops when its context is cancelled**. `TestRunCleanup_StopsWhenContextIsCancelled` proves there is no goroutine leak |
+| **Middleware chain** | [server.go](backend/internal/httpapi/server.go), [middleware.go](backend/internal/httpapi/middleware.go) | Every middleware is `func(http.Handler) http.Handler`. Request ID → recover → log → headers → timeout → router. The rate limiter wraps only the routes that need it |
+| **Values in a context** | `withRequestID` in [middleware.go](backend/internal/httpapi/middleware.go) | `context.WithValue` with an unexported key type (`type ctxKey int`), so no other package can collide with the key |
+| **Constant-time compare** | `adminOnly` in [middleware.go](backend/internal/httpapi/middleware.go) | `subtle.ConstantTimeCompare` so the admin token can't be guessed byte by byte from response times |
+| **Snapshot transaction** | [stats.go](backend/internal/postgres/stats.go) | `BeginTx` with `RepeatableRead` + `ReadOnly`: four queries, one consistent snapshot |
+| **Functional options** | `WithAdminToken`, `WithRateLimit`, `WithTrustProxy` | `NewServer(store, log, opts...)` stays readable as settings grow, and tests turn on only what they need |
+
+> **Q: Your rate limiter keys on the client IP. What goes wrong behind a proxy?**
+> Behind nginx every request comes from nginx's IP, so all users would share one bucket. nginx passes the real IP in `X-Real-IP`, and the server reads it only when `TRUST_PROXY=true`. If the server trusted that header without a proxy in front, a client could send a different fake IP each time and never be limited. `TestRateLimit_ProxyHeader` checks both cases.
