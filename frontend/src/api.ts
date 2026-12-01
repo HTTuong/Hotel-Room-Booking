@@ -59,6 +59,31 @@ export interface RoomSearch {
   type: RoomType | "";
 }
 
+export interface RoomStats {
+  room_id: number;
+  number: string;
+  type: RoomType;
+  nights_booked: number;
+  occupancy: number;
+  revenue_cents: number;
+}
+
+export interface Stats {
+  from: string;
+  to: string;
+  rooms: number;
+  room_nights_total: number;
+  room_nights_booked: number;
+  occupancy: number;
+  revenue_cents: number;
+  confirmed_bookings: number;
+  cancelled_bookings: number;
+  average_stay_nights: number;
+  per_room: RoomStats[];
+  daily: { date: string; rooms_booked: number }[];
+  upcoming: Booking[];
+}
+
 export class ApiError extends Error {
   status: number;
   code: string;
@@ -109,6 +134,11 @@ export const api = {
     request<Booking>("/bookings", { method: "POST", body: JSON.stringify(b) }),
 
   getBooking: (ref: string) => request<Booking>(`/bookings/${encodeURIComponent(ref.trim())}`),
+
+  adminStats: (token: string, from: string, to: string) =>
+    request<Stats>(`/admin/stats?${new URLSearchParams({ from, to })}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    }),
 
   cancelBooking: (ref: string) =>
     request<void>(`/bookings/${encodeURIComponent(ref.trim())}`, { method: "DELETE" }),

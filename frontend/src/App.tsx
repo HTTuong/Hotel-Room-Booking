@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, ApiError, type Booking, type Room, type RoomSearch } from "./api";
 import { BookingDialog } from "./components/BookingDialog";
+import { Dashboard } from "./components/Dashboard";
+import { ThemeToggle } from "./components/ThemeToggle";
 import { ShieldIcon, SparkleIcon, TicketIcon } from "./components/Icons";
 import { ManageBooking } from "./components/ManageBooking";
 import { RoomCard, RoomCardSkeleton } from "./components/RoomCard";
@@ -10,7 +12,7 @@ import { addDays, formatRange, nightsBetween, todayISO } from "./lib/dates";
 import { plural } from "./lib/format";
 import { loadBookings, saveBookings, upsertBooking } from "./lib/storage";
 
-type Tab = "search" | "manage";
+type Tab = "search" | "manage" | "dashboard";
 type Sort = "price-asc" | "price-desc" | "capacity";
 
 const SORTS: Record<Sort, { label: string; compare: (a: Room, b: Room) => number }> = {
@@ -101,7 +103,10 @@ export default function App() {
               onClick={() => setTab("manage")}>
               My bookings {activeCount > 0 && <span className="badge">{activeCount}</span>}
             </button>
+            <button className={`tab ${tab === "dashboard" ? "active" : ""}`} aria-current={tab === "dashboard" ? "page" : undefined}
+              onClick={() => setTab("dashboard")}>Dashboard</button>
           </nav>
+          <ThemeToggle />
         </div>
       </header>
 
@@ -179,6 +184,10 @@ export default function App() {
               </div>
             </div>
           </section>
+        </main>
+      ) : tab === "dashboard" ? (
+        <main className="container page">
+          <Dashboard />
         </main>
       ) : (
         <main className="container page">

@@ -3,7 +3,9 @@
 // unknown references) so the UI can be tested end to end without a server.
 import { vi } from "vitest";
 import type { Booking, Room } from "../api";
-import { nightsBetween, overlaps } from "../lib/dates";
+import { addDays, nightsBetween, overlaps } from "../lib/dates";
+
+export const ADMIN_TOKEN = "t0ken";
 
 export const ROOMS: Room[] = [
   { id: 1, number: "101", type: "single", capacity: 1, price_per_night_cents: 6500, description: "Quiet single.", amenities: ["Wi-Fi"] },
@@ -85,6 +87,26 @@ export function installFakeApi(): FakeApi {
       };
       api.bookings.push(b);
       return json(201, b);
+    }
+
+    if (method === "GET" && path === "/admin/stats") {
+      const auth = new Headers(init?.headers).get("Authorization");
+      if (auth !== `Bearer ${ADMIN_TOKEN}`) return error(401, "unauthorized", "A valid admin token is required.");
+      const from = q.get("from")!, to = q.get("to")!;
+      return json(200, {
+        from, to, rooms: 2, room_nights_total: 2 * nightsBetween(from, to), room_nights_booked: 3, occupancy: 0.25,
+        revenue_cents: 27000, confirmed_bookings: 2, cancelled_bookings: 1, average_stay_nights: 1.5,
+        per_room: [
+          { room_id: 1, number: "101", type: "single", nights_booked: 1, occupancy: 1 / 6, revenue_cents: 6500 },
+          { room_id: 2, number: "103", type: "double", nights_booked: 2, occupancy: 2 / 6, revenue_cents: 18000 },
+        ],
+        daily: Array.from({ length: nightsBetween(from, to) }, (_, i) => ({ date: addDays(from, i), rooms_booked: i % 3 })),
+        upcoming: [{
+          reference: "UPCMNG22", room_id: 2, room_number: "103", room_type: "double", guest_name: "Mai Le",
+          guest_email: "mai@example.com", guests: 2, check_in: addDays(from, 2), check_out: addDays(from, 4),
+          nights: 2, total_cents: 18000, status: "confirmed", created_at: "",
+        }],
+      });
     }
 
     const ref = path.match(/^\/bookings\/([A-Z0-9]+)$/i)?.[1]?.toUpperCase();
