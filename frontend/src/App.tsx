@@ -1,233 +1,203 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { api, ApiError, type Booking, type Room } from "./api";
+import { useEffect, useMemo, useState } from "react";
+import { api, ApiError, type Booking, type Room, type RoomSearch } from "./api";
+import { BookingDialog } from "./components/BookingDialog";
+import { ShieldIcon, SparkleIcon, TicketIcon } from "./components/Icons";
+import { ManageBooking } from "./components/ManageBooking";
+import { RoomCard, RoomCardSkeleton } from "./components/RoomCard";
+import { SearchBar } from "./components/SearchBar";
+import { useToast } from "./components/Toasts";
+import { addDays, formatRange, nightsBetween, todayISO } from "./lib/dates";
+import { plural } from "./lib/format";
+import { loadBookings, saveBookings, upsertBooking } from "./lib/storage";
 
-const STORAGE_KEY = "my-bookings";
+type Tab = "search" | "manage";
+type Sort = "price-asc" | "price-desc" | "capacity";
 
-function toISODate(d: Date): string {
-  return d.toISOString().slice(0, 10);
-}
-
-function addDays(iso: string, days: number): string {
-  const d = new Date(iso + "T00:00:00Z");
-  d.setUTCDate(d.getUTCDate() + days);
-  return toISODate(d);
-}
-
-function nightsBetween(from: string, to: string): number {
-  return Math.round((Date.parse(to) - Date.parse(from)) / 86_400_000);
-}
-
-const money = (cents: number) =>
-  (cents / 100).toLocaleString("en-US", { style: "currency", currency: "USD" });
-
-type Notice = { kind: "success" | "error"; text: string } | null;
+const SORTS: Record<Sort, { label: string; compare: (a: Room, b: Room) => number }> = {
+  "price-asc": { label: "Price: low to high", compare: (a, b) => a.price_per_night_cents - b.price_per_night_cents },
+  "price-desc": { label: "Price: high to low", compare: (a, b) => b.price_per_night_cents - a.price_per_night_cents },
+  capacity: { label: "Most guests", compare: (a, b) => b.capacity - a.capacity },
+};
 
 export default function App() {
-  const today = toISODate(new Date());
-  const [from, setFrom] = useState(addDays(today, 7));
-  const [to, setTo] = useState(addDays(today, 9));
-  const [searched, setSearched] = useState<{ from: string; to: string } | null>(null);
+  const notify = useToast();
+  const [tab, setTab] = useState<Tab>("search");
+  const [search, setSearch] = useState<RoomSearch | null>(null);
   const [rooms, setRooms] = useState<Room[]>([]);
   const [loading, setLoading] = useState(false);
-  const [notice, setNotice] = useState<Notice>(null);
+  const [loadError, setLoadError] = useState("");
+  const [sort, setSort] = useState<Sort>("price-asc");
   const [selected, setSelected] = useState<Room | null>(null);
-  const [myBookings, setMyBookings] = useState<Booking[]>(() =>
-    JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "[]"),
-  );
+  const [myBookings, setMyBookings] = useState<Booking[]>(loadBookings);
 
-  useEffect(() => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(myBookings));
-  }, [myBookings]);
+  const initialSearch = useMemo<RoomSearch>(() => {
+    const from = addDays(todayISO(), 7);
+    return { from, to: addDays(from, 2), guests: 2, type: "" };
+  }, []);
 
-  // Show results for the default dates right away.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => { search(); }, []);
+  useEffect(() => saveBookings(myBookings), [myBookings]);
 
-  async function search(range = { from, to }) {
+  async function runSearch(s: RoomSearch) {
     setLoading(true);
-    setSelected(null);
+    setLoadError("");
     try {
-      setRooms(await api.availableRooms(range.from, range.to));
-      setSearched(range);
+      setRooms(await api.availableRooms(s));
+      setSearch(s);
     } catch (err) {
       setRooms([]);
-      setSearched(null);
-      setNotice({ kind: "error", text: (err as Error).message });
+      setLoadError((err as Error).message);
     } finally {
       setLoading(false);
     }
   }
 
-  function onSearch(e: FormEvent) {
-    e.preventDefault();
-    setNotice(null);
-    search();
+  // Show results for the default search right away.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => { runSearch(initialSearch); }, []);
+
+  function onBooked(b: Booking) {
+    setMyBookings((list) => upsertBooking(list, b));
+    if (search) runSearch(search); // the room is no longer free for these dates
   }
 
-  async function onBooked(b: Booking) {
-    setMyBookings((prev) => [b, ...prev]);
-    setNotice({
-      kind: "success",
-      text: `Booked room ${selected?.number} from ${b.check_in} to ${b.check_out}. Booking #${b.id}.`,
-    });
-    if (searched) await search(searched);
-  }
-
-  async function onConflict(message: string) {
-    setNotice({ kind: "error", text: message });
-    if (searched) await search(searched); // refresh: the room is gone now
+  function onConflict(room: Room) {
+    setSelected(null);
+    notify("error", `Room ${room.number} was just taken`,
+      "Someone else booked it a moment ago. The list has been refreshed.");
+    if (search) runSearch(search);
   }
 
   async function cancel(b: Booking) {
     try {
-      await api.cancelBooking(b.id);
-      setNotice({ kind: "success", text: `Booking #${b.id} was cancelled.` });
+      await api.cancelBooking(b.reference);
+      notify("success", "Booking cancelled", `Booking ${b.reference} is cancelled. The room is free again.`);
     } catch (err) {
-      // 404 means it was already cancelled; treat it as cancelled locally.
+      // 404: already cancelled (maybe from another device). Reflect that locally.
       if (!(err instanceof ApiError && err.status === 404)) {
-        setNotice({ kind: "error", text: (err as Error).message });
-        return;
+        notify("error", "Could not cancel", (err as Error).message);
+        throw err;
       }
     }
-    setMyBookings((prev) =>
-      prev.map((x) => (x.id === b.id ? { ...x, status: "cancelled" } : x)),
-    );
-    if (searched) await search(searched);
+    setMyBookings((list) => list.map((x) => (x.reference === b.reference ? { ...x, status: "cancelled" } : x)));
+    if (search) runSearch(search);
   }
 
-  const nights = searched ? nightsBetween(searched.from, searched.to) : 0;
+  const sorted = useMemo(() => [...rooms].sort(SORTS[sort].compare), [rooms, sort]);
+  const nights = search ? nightsBetween(search.from, search.to) : 0;
+  const activeCount = myBookings.filter((b) => b.status === "confirmed").length;
 
   return (
-    <main>
-      <header>
-        <h1>Hotel Room Booking</h1>
-        <p className="muted">Pick your dates, find a free room, book it.</p>
+    <>
+      <header className="topbar">
+        <div className="container topbar-inner">
+          <a className="brand" href="/" aria-label="Harbor Stay home">
+            <span className="brand-mark">H</span>
+            Harbor Stay
+          </a>
+          <nav className="tabs" aria-label="Main">
+            <button className={`tab ${tab === "search" ? "active" : ""}`} aria-current={tab === "search" ? "page" : undefined}
+              onClick={() => setTab("search")}>Find a room</button>
+            <button className={`tab ${tab === "manage" ? "active" : ""}`} aria-current={tab === "manage" ? "page" : undefined}
+              onClick={() => setTab("manage")}>
+              My bookings {activeCount > 0 && <span className="badge">{activeCount}</span>}
+            </button>
+          </nav>
+        </div>
       </header>
 
-      <form className="card search" onSubmit={onSearch}>
-        <label>
-          Check-in
-          <input type="date" value={from} min={today} required
-            onChange={(e) => setFrom(e.target.value)} />
-        </label>
-        <label>
-          Check-out
-          <input type="date" value={to} min={addDays(from, 1)} required
-            onChange={(e) => setTo(e.target.value)} />
-        </label>
-        <button type="submit" disabled={loading}>
-          {loading ? "Searching…" : "Search"}
-        </button>
-      </form>
+      {tab === "search" ? (
+        <main>
+          <section className="hero">
+            <div className="container">
+              <p className="eyebrow"><SparkleIcon size={16} /> Real-time availability</p>
+              <h1>Find your perfect stay</h1>
+              <p className="hero-sub">
+                Ten rooms, from cosy singles to panoramic suites. Pick your dates and book in seconds.
+              </p>
+              <SearchBar initial={initialSearch} loading={loading} onSearch={runSearch} />
+            </div>
+          </section>
 
-      {notice && (
-        <div className={`notice ${notice.kind}`} role="status">
-          {notice.text}
-        </div>
-      )}
-
-      {searched && (
-        <section>
-          <h2>
-            {rooms.length} room{rooms.length === 1 ? "" : "s"} available · {searched.from} → {searched.to} ({nights} night{nights === 1 ? "" : "s"})
-          </h2>
-          {rooms.length === 0 && <p className="muted">No rooms are free for these dates. Try other dates.</p>}
-          <div className="rooms">
-            {rooms.map((r) => (
-              <article key={r.id} className={`card room ${selected?.id === r.id ? "active" : ""}`}>
-                <div className="room-head">
-                  <strong>Room {r.number}</strong>
-                  <span className="tag">{r.type}</span>
-                </div>
-                <p className="muted">Up to {r.capacity} guest{r.capacity === 1 ? "" : "s"}</p>
-                <p>
-                  {money(r.price_per_night_cents)} / night
-                  <br />
-                  <strong>{money(r.price_per_night_cents * nights)}</strong> total
-                </p>
-                {selected?.id === r.id ? (
-                  <BookingForm room={r} from={searched.from} to={searched.to}
-                    onBooked={onBooked} onConflict={onConflict}
-                    onCancel={() => setSelected(null)} />
-                ) : (
-                  <button onClick={() => { setSelected(r); setNotice(null); }}>Book</button>
-                )}
-              </article>
-            ))}
-          </div>
-        </section>
-      )}
-
-      {myBookings.length > 0 && (
-        <section>
-          <h2>My bookings</h2>
-          <ul className="bookings">
-            {myBookings.map((b) => (
-              <li key={b.id} className="card">
+          <section className="container results" aria-live="polite">
+            {search && (
+              <div className="results-head">
                 <div>
-                  <strong>#{b.id}</strong> · {b.check_in} → {b.check_out} · {money(b.total_cents)}
-                  <span className={`tag ${b.status}`}>{b.status}</span>
+                  <h2>{loading ? "Searching…" : `${plural(rooms.length, "room")} available`}</h2>
+                  <p className="muted">
+                    {formatRange(search.from, search.to)} · {plural(nights, "night")} · {plural(search.guests, "guest")}
+                  </p>
                 </div>
-                {b.status === "confirmed" && (
-                  <button className="secondary" onClick={() => cancel(b)}>Cancel</button>
-                )}
-              </li>
-            ))}
-          </ul>
-        </section>
+                <label className="sort">
+                  <span className="muted small">Sort by</span>
+                  <select value={sort} onChange={(e) => setSort(e.target.value as Sort)} aria-label="Sort rooms">
+                    {Object.entries(SORTS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
+                  </select>
+                </label>
+              </div>
+            )}
+
+            {loadError && (
+              <div className="empty error-box" role="alert">
+                <p>{loadError}</p>
+                {search && <button className="btn btn-ghost" onClick={() => runSearch(search)}>Try again</button>}
+              </div>
+            )}
+
+            <div className="room-grid">
+              {loading && rooms.length === 0
+                ? Array.from({ length: 6 }, (_, i) => <RoomCardSkeleton key={i} />)
+                : sorted.map((r) => <RoomCard key={r.id} room={r} nights={nights} onSelect={setSelected} />)}
+            </div>
+
+            {!loading && search && !loadError && rooms.length === 0 && (
+              <div className="empty">
+                <p><strong>No rooms match.</strong> Try different dates, fewer guests or any room type.</p>
+              </div>
+            )}
+          </section>
+
+          <section className="container features">
+            <div className="feature">
+              <ShieldIcon />
+              <div>
+                <h3>Never double-booked</h3>
+                <p className="muted">Each room and night can only be sold once, even when many guests book at the same moment.</p>
+              </div>
+            </div>
+            <div className="feature">
+              <TicketIcon />
+              <div>
+                <h3>Free cancellation</h3>
+                <p className="muted">Cancel any time with your booking reference. The room is released instantly.</p>
+              </div>
+            </div>
+            <div className="feature">
+              <SparkleIcon />
+              <div>
+                <h3>Live availability</h3>
+                <p className="muted">See each room's calendar before you book, straight from the database.</p>
+              </div>
+            </div>
+          </section>
+        </main>
+      ) : (
+        <main className="container page">
+          <ManageBooking myBookings={myBookings} onCancel={cancel}
+            onFound={(b) => setMyBookings((list) =>
+              list.some((x) => x.reference === b.reference) ? upsertBooking(list, b) : list)} />
+        </main>
       )}
-    </main>
-  );
-}
 
-interface BookingFormProps {
-  room: Room;
-  from: string;
-  to: string;
-  onBooked: (b: Booking) => void;
-  onConflict: (message: string) => void;
-  onCancel: () => void;
-}
+      <footer className="footer">
+        <div className="container">
+          Harbor Stay · a demo project built with Go, PostgreSQL and React
+        </div>
+      </footer>
 
-function BookingForm({ room, from, to, onBooked, onConflict, onCancel }: BookingFormProps) {
-  const [name, setName] = useState("");
-  const [email, setEmail] = useState("");
-  const [error, setError] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-
-  async function submit(e: FormEvent) {
-    e.preventDefault();
-    setSubmitting(true);
-    setError("");
-    try {
-      const b = await api.createBooking({
-        room_id: room.id, guest_name: name, guest_email: email, check_in: from, check_out: to,
-      });
-      onBooked(b);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        onConflict(`Sorry, room ${room.number} was just booked by someone else. Please pick another room.`);
-      } else {
-        setError((err as Error).message);
-      }
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  return (
-    <form className="booking-form" onSubmit={submit}>
-      <input placeholder="Full name" value={name} required maxLength={100}
-        onChange={(e) => setName(e.target.value)} />
-      <input type="email" placeholder="Email" value={email} required
-        onChange={(e) => setEmail(e.target.value)} />
-      {error && <p className="error-text">{error}</p>}
-      <div className="row">
-        <button type="submit" disabled={submitting}>
-          {submitting ? "Booking…" : "Confirm booking"}
-        </button>
-        <button type="button" className="secondary" onClick={onCancel}>Back</button>
-      </div>
-    </form>
+      {selected && search && (
+        <BookingDialog room={selected} from={search.from} to={search.to} nights={nights} guests={search.guests}
+          onClose={() => setSelected(null)} onBooked={onBooked} onConflict={onConflict} />
+      )}
+    </>
   );
 }
