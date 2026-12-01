@@ -138,6 +138,30 @@ func (f *fakeStore) CancelBooking(_ context.Context, ref string) error {
 	return nil
 }
 
+// Stats does a simple version of the real calculation: enough to test the
+// HTTP layer (auth, defaults, JSON shape). The maths is tested against
+// Postgres in the postgres package.
+func (f *fakeStore) Stats(_ context.Context, window booking.Stay, _ time.Time) (booking.Stats, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st := booking.Stats{Window: window, Rooms: len(f.rooms), RoomNightsTotal: len(f.rooms) * window.Nights()}
+	for _, r := range f.rooms {
+		rs := booking.RoomStats{Room: r}
+		for _, b := range f.bookings {
+			if b.RoomID == r.ID && b.Status == booking.StatusConfirmed && b.Stay.Overlaps(window) {
+				rs.NightsBooked += b.Stay.Nights()
+				st.ConfirmedBookings++
+				st.UpcomingCheckIns = append(st.UpcomingCheckIns, b)
+			}
+		}
+		rs.RevenueCents = rs.NightsBooked * r.PricePerNightCents
+		st.RoomNightsBooked += rs.NightsBooked
+		st.RevenueCents += rs.RevenueCents
+		st.PerRoom = append(st.PerRoom, rs)
+	}
+	return st, nil
+}
+
 func (f *fakeStore) Ping(context.Context) error { return nil }
 
 // ---- test helpers ----

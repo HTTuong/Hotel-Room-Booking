@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/HTTuong/Hotel-Room-Booking/backend/internal/booking"
+	"github.com/HTTuong/Hotel-Room-Booking/backend/internal/ratelimit"
 )
 
 // Store is what the HTTP layer needs from storage. It is declared here, where
@@ -20,6 +21,7 @@ type Store interface {
 	CreateBooking(ctx context.Context, nb booking.NewBooking) (booking.Booking, error)
 	GetBooking(ctx context.Context, ref string) (booking.Booking, error)
 	CancelBooking(ctx context.Context, ref string) error
+	Stats(ctx context.Context, window booking.Stay, today time.Time) (booking.Stats, error)
 	Ping(ctx context.Context) error
 }
 
@@ -29,6 +31,9 @@ type Server struct {
 	log            *slog.Logger
 	now            func() time.Time
 	requestTimeout time.Duration
+	adminToken     string             // empty: admin endpoints are disabled
+	limiter        *ratelimit.Limiter // nil: no rate limiting
+	trustProxy     bool               // read the client IP from X-Real-IP (set by our nginx)
 }
 
 // Option customizes a Server.
@@ -44,6 +49,23 @@ func WithRequestTimeout(d time.Duration) Option {
 	return func(s *Server) { s.requestTimeout = d }
 }
 
+// WithAdminToken enables the admin endpoints, protected by this bearer token.
+func WithAdminToken(token string) Option {
+	return func(s *Server) { s.adminToken = token }
+}
+
+// WithRateLimit limits booking, lookup and cancel requests per client IP.
+func WithRateLimit(l *ratelimit.Limiter) Option {
+	return func(s *Server) { s.limiter = l }
+}
+
+// WithTrustProxy makes the server take the client IP from the X-Real-IP
+// header. Only enable it behind a proxy that sets the header, otherwise
+// clients could pick any IP and escape the rate limit.
+func WithTrustProxy(trust bool) Option {
+	return func(s *Server) { s.trustProxy = trust }
+}
+
 // NewServer returns the API's http.Handler with all routes and middleware.
 func NewServer(store Store, log *slog.Logger, opts ...Option) http.Handler {
 	s := &Server{store: store, log: log, now: time.Now, requestTimeout: 5 * time.Second}
@@ -56,10 +78,13 @@ func NewServer(store Store, log *slog.Logger, opts ...Option) http.Handler {
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /rooms/available", s.availableRooms)
 	mux.HandleFunc("GET /rooms/{id}/calendar", s.roomCalendar)
-	mux.HandleFunc("POST /bookings", s.createBooking)
-	mux.HandleFunc("GET /bookings/{ref}", s.getBooking)
-	mux.HandleFunc("DELETE /bookings/{ref}", s.cancelBooking)
+	// Writes and reference lookups are rate limited: this stops a client from
+	// flooding bookings or trying references until one matches.
+	mux.Handle("POST /bookings", s.rateLimited(s.createBooking))
+	mux.Handle("GET /bookings/{ref}", s.rateLimited(s.getBooking))
+	mux.Handle("DELETE /bookings/{ref}", s.rateLimited(s.cancelBooking))
+	mux.Handle("GET /admin/stats", s.adminOnly(s.stats))
 
 	// Outermost middleware runs first.
-	return s.recoverPanic(s.logRequests(securityHeaders(s.withTimeout(mux))))
+	return s.withRequestID(s.recoverPanic(s.logRequests(securityHeaders(s.withTimeout(mux)))))
 }

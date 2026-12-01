@@ -265,11 +265,12 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		status, code = http.StatusConflict, "room_unavailable"
 		msg = "This room was just booked by someone else for these dates."
 	case errors.Is(err, context.DeadlineExceeded):
-		s.log.Warn("request timed out", "method", r.Method, "path", r.URL.Path)
+		s.log.Warn("request timed out", "method", r.Method, "path", r.URL.Path, "request_id", requestIDFrom(r.Context()))
 		status, code, msg = http.StatusGatewayTimeout, "timeout", "The request took too long. Please try again."
 	default:
 		// Never leak internal details (SQL, hostnames...) to the client.
-		s.log.Error("internal error", "method", r.Method, "path", r.URL.Path, "err", err)
+		s.log.Error("internal error", "method", r.Method, "path", r.URL.Path, "err", err,
+			"request_id", requestIDFrom(r.Context()))
 		status, code, msg = http.StatusInternalServerError, "internal_error", "Something went wrong. Please try again."
 	}
 	writeJSON(w, status, errorJSON{Error: errorBody{Code: code, Message: msg}})

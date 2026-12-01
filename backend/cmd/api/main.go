@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 
 	"github.com/HTTuong/Hotel-Room-Booking/backend/internal/httpapi"
 	"github.com/HTTuong/Hotel-Room-Booking/backend/internal/postgres"
+	"github.com/HTTuong/Hotel-Room-Booking/backend/internal/ratelimit"
 )
 
 func main() {
@@ -52,9 +54,24 @@ func run(log *slog.Logger) error {
 		return fmt.Errorf("connect to database: %w", err)
 	}
 
+	// Rate limit for bookings, lookups and cancels, per client IP.
+	limiter := ratelimit.New(envFloat("RATE_LIMIT_PER_MINUTE", 30), int(envFloat("RATE_LIMIT_BURST", 10)))
+	go limiter.RunCleanup(ctx, time.Minute, 10*time.Minute) // stops when ctx is cancelled
+
+	adminToken := os.Getenv("ADMIN_TOKEN")
+	if adminToken == "" {
+		log.Info("ADMIN_TOKEN not set: admin endpoints are disabled")
+	}
+
+	handler := httpapi.NewServer(postgres.New(pool), log,
+		httpapi.WithAdminToken(adminToken),
+		httpapi.WithRateLimit(limiter),
+		httpapi.WithTrustProxy(os.Getenv("TRUST_PROXY") == "true"),
+	)
+
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           httpapi.NewServer(postgres.New(pool), log),
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
@@ -84,4 +101,12 @@ func run(log *slog.Logger) error {
 		return fmt.Errorf("shutdown: %w", err)
 	}
 	return nil
+}
+
+// envFloat reads a number from the environment, or returns def.
+func envFloat(key string, def float64) float64 {
+	if v, err := strconv.ParseFloat(os.Getenv(key), 64); err == nil && v > 0 {
+		return v
+	}
+	return def
 }

@@ -26,6 +26,12 @@ services:
     environment:
       DATABASE_URL: postgres://booking:booking@db:5432/booking?sslmode=disable
       PORT: "8080"
+      # Demo only: change this before running anywhere real.
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-demo-admin-token}
+      # nginx sets X-Real-IP, so the rate limit sees the real client IP.
+      TRUST_PROXY: "true"
+      RATE_LIMIT_PER_MINUTE: "30"
+      RATE_LIMIT_BURST: "10"
     ports:
       - "8080:8080"
     depends_on:
