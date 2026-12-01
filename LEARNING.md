@@ -20,9 +20,9 @@ Three patterns used in this project:
 
 | Pattern | Where | Why |
 |---|---|---|
-| **Sentinel errors**: `var ErrRoomUnavailable = errors.New(...)` | [booking.go:18](backend/internal/booking/booking.go#L18) | Named errors that other packages can recognize |
-| **Wrapping** with `%w`: `fmt.Errorf("room %d: %w", id, booking.ErrRoomUnavailable)` | [store.go:118](backend/internal/postgres/store.go#L118) | Adds context to the message ("room 1: room is not available…") but keeps the original error inside |
-| **Checking** with `errors.Is` / `errors.As` | [handlers.go:162](backend/internal/httpapi/handlers.go#L162), [store.go:118](backend/internal/postgres/store.go#L118) | `errors.Is` looks through the wrapping layers. `errors.As` pulls out a typed error (`*pgconn.PgError`) to read its code |
+| **Sentinel errors**: `var ErrRoomUnavailable = errors.New(...)` | [booking.go:20](backend/internal/booking/booking.go#L20) | Named errors that other packages can recognize |
+| **Wrapping** with `%w`: `fmt.Errorf("room %d: %w", id, booking.ErrRoomUnavailable)` | [store.go:147](backend/internal/postgres/store.go#L147) | Adds context to the message ("room 1: room is not available…") but keeps the original error inside |
+| **Checking** with `errors.Is` / `errors.As` | [handlers.go:249](backend/internal/httpapi/handlers.go#L249), [store.go:147](backend/internal/postgres/store.go#L147) | `errors.Is` looks through the wrapping layers. `errors.As` pulls out a typed error (`*pgconn.PgError`) to read its code |
 
 How an error travels in this project:
 
@@ -49,7 +49,7 @@ A goroutine is a very cheap thread managed by the Go runtime (it starts with a f
 Goroutines are written explicitly in two places:
 
 - [main.go:67](backend/cmd/api/main.go#L67): `ListenAndServe` blocks, so it runs in its own goroutine while `main` waits for either a server error or a shutdown signal (`select`).
-- [store_test.go:197](backend/internal/postgres/store_test.go#L197): the concurrency test starts 50 goroutines. They use three tools from the standard library:
+- [store_test.go:365](backend/internal/postgres/store_test.go#L365): the concurrency test starts 50 goroutines. They use three tools from the standard library:
   - `sync.WaitGroup` waits until all 50 have finished.
   - A **start gate**, `start := make(chan struct{})`. Every goroutine blocks on `<-start`. `close(start)` releases all of them at the same instant, which gives the best chance of a real collision.
   - `atomic.Int32` counts successes and conflicts safely from many goroutines without a mutex.
@@ -59,10 +59,10 @@ Goroutines are written explicitly in two places:
 `context.Context` carries a **deadline and a cancel signal** through a chain of calls. Every database call in this project receives `r.Context()`:
 
 - If the client disconnects, the request's context is cancelled, and pgx stops the running query.
-- [middleware.go:12](backend/internal/httpapi/middleware.go#L12) adds a 5-second deadline to every request with `context.WithTimeout`. If the deadline passes, the database call returns `context.DeadlineExceeded`, and the API answers `504` ([handlers.go:178](backend/internal/httpapi/handlers.go#L178)).
+- [middleware.go:12](backend/internal/httpapi/middleware.go#L12) adds a 5-second deadline to every request with `context.WithTimeout`. If the deadline passes, the database call returns `context.DeadlineExceeded`, and the API answers `504` ([handlers.go:267](backend/internal/httpapi/handlers.go#L267)).
 - [main.go:40](backend/cmd/api/main.go#L40): `signal.NotifyContext` gives a context that is cancelled on Ctrl+C or `SIGTERM` (what Docker sends). Then `srv.Shutdown` stops taking new requests and waits up to 10 seconds for the running ones to finish: a **graceful shutdown**.
 
-`TestRequestTimeout` ([handlers_test.go:286](backend/internal/httpapi/handlers_test.go#L286)) proves this works: the fake store blocks until the context is done, the server is configured with a 50 ms timeout, and the test checks that the answer is `504` and arrives fast.
+`TestRequestTimeout` ([handlers_test.go:453](backend/internal/httpapi/handlers_test.go#L453)) proves this works: the fake store blocks until the context is done, the server is configured with a 50 ms timeout, and the test checks that the answer is `504` and arrives fast.
 
 > **Q: How does your API handle many requests at once, and what happens to a slow request?**
 > `net/http` runs each connection on its own goroutine, so requests are handled in parallel. Each request has a context with a 5 s deadline. I pass that context to every database call, so when the deadline passes or the client leaves, the query is cancelled instead of holding a connection for nothing.
@@ -77,9 +77,11 @@ The HTTP layer declares what it needs from storage ([server.go:17](backend/inter
 
 ```go
 type Store interface {
-    AvailableRooms(ctx context.Context, stay booking.Stay) ([]booking.Room, error)
+    AvailableRooms(ctx context.Context, f booking.RoomFilter) ([]booking.Room, error)
+    RoomCalendar(ctx context.Context, roomID int64, window booking.Stay) ([]booking.Stay, error)
     CreateBooking(ctx context.Context, nb booking.NewBooking) (booking.Booking, error)
-    CancelBooking(ctx context.Context, id int64) error
+    GetBooking(ctx context.Context, ref string) (booking.Booking, error)
+    CancelBooking(ctx context.Context, ref string) error
     Ping(ctx context.Context) error
 }
 ```
@@ -87,7 +89,7 @@ type Store interface {
 Two types satisfy it:
 
 - `postgres.Store`, the real one, used in `main.go`.
-- `fakeStore` ([handlers_test.go:23](backend/internal/httpapi/handlers_test.go#L23)), an in-memory map used by the handler tests. The 20 handler test cases run in about a second with **no database**.
+- `fakeStore` ([handlers_test.go:23](backend/internal/httpapi/handlers_test.go#L23)), an in-memory map used by the handler tests. The 46 handler test cases run in about a second with **no database**.
 
 Two Go idioms worth naming:
 
@@ -116,7 +118,7 @@ if free {
 
 Between steps 1 and 2, another request can run step 1, also see "free", and also insert. Both succeed, and the room is double-booked. This is a **race condition** of the *check-then-act* kind. It is the same class of bug as a duplicate alert in an IoT system, where two events both check "has an alert been raised?", both see "no", and both raise one.
 
-`TestNaiveCheckThenInsert_AllowsDoubleBooking` ([store_test.go:257](backend/internal/postgres/store_test.go#L257)) reproduces it with a real database. Result: **50 of 50** concurrent requests booked the same room for the same dates.
+`TestNaiveCheckThenInsert_AllowsDoubleBooking` ([store_test.go:465](backend/internal/postgres/store_test.go#L465)) reproduces it with a real database. Result: **50 of 50** concurrent requests booked the same room for the same dates.
 
 ### Why a Go mutex is not enough
 
@@ -136,10 +138,10 @@ In plain words: "no two confirmed rows may have equal `room_id` and overlapping 
 
 The first version had only the constraint. Under 50 concurrent inserts for one room, Postgres reported **`deadlock detected` (40P01)**: the inserts were waiting on each other, and Postgres had to break each cycle, roughly one per second. The test took 50 s and failed.
 
-The fix ([store.go:94](backend/internal/postgres/store.go#L94)) is to lock the room row first, inside a transaction:
+The fix ([store.go:118](backend/internal/postgres/store.go#L118)) is to lock the room row first, inside a transaction:
 
 ```sql
-SELECT price_per_night_cents FROM rooms WHERE id = $1 FOR UPDATE
+SELECT number, type, capacity, price_per_night_cents FROM rooms WHERE id = $1 FOR UPDATE
 ```
 
 Now bookings for the same room wait in line, one after another, while bookings for different rooms run in parallel. The constraint is still the final guarantee. The lock just makes waiting orderly. Result: 1 success, 49 clean conflicts, in under 2 s.
@@ -158,10 +160,10 @@ Try it: delete the `f.mu.Lock()` / `defer f.mu.Unlock()` lines in `fakeStore` ([
 ```
 $ go test -race -run TestConcurrentRequests ./internal/httpapi/
 WARNING: DATA RACE
-Read at ... by goroutine 31:
-      handlers_test.go:76
-Previous write at ... by goroutine 28:
-      handlers_test.go:87
+Read at 0x00c00008b1a0 by goroutine 34:
+      handlers_test.go:53     ← reading the bookings map
+Previous write at 0x00c00008b1a0 by goroutine 24:
+      handlers_test.go:115    ← writing the bookings map
 --- FAIL: TestConcurrentRequests
 ```
 
@@ -175,3 +177,17 @@ It points to the exact lines: one goroutine reads the bookings map while another
 
 > **Q: What does `go test -race` detect?**
 > Data races: unsynchronized concurrent access to the same memory in the Go process, at least one being a write. It reports both stack traces. It does not detect logical races such as two requests double-booking through the database. For that I wrote a test that runs 50 concurrent bookings and checks the outcome. CI runs every test with `-race`.
+
+---
+
+## Bonus: other Go testing tools used here
+
+| Tool | Where | What it shows |
+|---|---|---|
+| **Fuzzing** (`func FuzzXxx(f *testing.F)`) | [stay_test.go:109](backend/internal/booking/stay_test.go#L109) | Go generates millions of random inputs for `ParseStay`. The test checks it never panics and never accepts a stay that breaks a rule. CI runs it for 15 s on every push |
+| **Examples** (`func ExampleXxx()`) | [example_test.go](backend/internal/booking/example_test.go) | Documentation that is compiled and run: `go test` fails if the printed output stops matching the `// Output:` comment |
+| **Generics in tests** | `decode[T any]` in [handlers_test.go](backend/internal/httpapi/handlers_test.go) | One helper decodes any JSON response type |
+| **Test doubles via a function field** | `Store.newReference` in [store.go](backend/internal/postgres/store.go) | Tests swap the random reference generator for a fixed sequence to force a collision and prove the retry works |
+
+> **Q: How do you make booking references safe?**
+> Numeric ids are guessable, so the public API uses an 8-character code from `crypto/rand` (not `math/rand`, which is predictable). The alphabet has 32 characters, so `byte % 32` is unbiased, and it leaves out 0/O and 1/I. A unique constraint catches the rare collision; the store retries with a new code up to 3 times. A test forces the collision with a fake generator.

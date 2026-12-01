@@ -39,6 +39,8 @@ jobs:
         run: go vet ./...
       - name: go test -race
         run: go test -race -count=1 -v ./...
+      - name: fuzz ParseStay (short run)
+        run: go test -run='^$' -fuzz=FuzzParseStay -fuzztime=15s ./internal/booking/
       - name: go build
         run: go build ./...
 
@@ -55,5 +57,7 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
+      - name: unit and component tests (Vitest)
+        run: npm test
       - name: type-check and build
         run: npm run build

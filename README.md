@@ -1,31 +1,49 @@
-# Hotel Room Booking API
+# Hotel Room Booking (Go + PostgreSQL + React)
 
 [![CI](https://github.com/HTTuong/Hotel-Room-Booking/actions/workflows/ci.yml/badge.svg)](https://github.com/HTTuong/Hotel-Room-Booking/actions/workflows/ci.yml)
 
-A small hotel room booking system: a **Go** REST API on **PostgreSQL** with a **React** page to search free rooms, book and cancel.
+A hotel room booking system: a **Go** REST API on **PostgreSQL**, with a **React** web app to search rooms, check a room's calendar, book, and manage bookings.
 
 The main feature: **a room can never be double-booked**, even when many people book the same room for the same dates at the same moment. PostgreSQL enforces this rule, and a test that fires **50 concurrent bookings** at one room shows that exactly one of them succeeds.
 
-![Screenshot](docs/screenshot.png)
+![Search page](docs/screenshot.png)
+
+| Booking with live availability calendar | Confirmation with booking reference |
+|---|---|
+| ![Booking dialog](docs/booking-dialog.png) | ![Confirmation](docs/confirmation.png) |
+
+| My bookings | Mobile |
+|---|---|
+| ![My bookings](docs/my-bookings.png) | <img src="docs/mobile.png" width="260" alt="Mobile layout"> |
 
 ## Features
 
-- **Search available rooms** for a date range, with price per night and total price
-- **Book a room** with a guest name and email
-- **Cancel a booking.** The dates become free again and the booking is kept as history
-- **Input validation:** check-out must be after check-in, no dates in the past, at most 30 nights, valid email
-- **Double-booking prevention** at the database level
-- **Clear errors:** `400` bad input, `404` not found, `409` room already taken, `504` request timed out
+**For guests**
+- **Search available rooms** by dates, number of guests and room type; sort by price or size
+- **Room details:** description, amenities, price per night and total for the stay
+- **Availability calendar** for each room: booked nights, your stay and free nights at a glance
+- **Book** with name and email, and get a short **booking reference** (e.g. `K7MPQ2XA`)
+- **Find a booking** by reference, and **cancel** it (with a confirm step); the room is released instantly
+- **My bookings:** bookings made in this browser, kept between visits
+- Clear messages when someone else books the room first (`409`), when input is invalid, or when the server is unreachable
+- Responsive layout, keyboard-friendly modal dialog, reduced-motion support
+
+**Under the hood**
+- **Double-booking prevention** with a PostgreSQL exclusion constraint, plus a per-room row lock
+- **Unguessable references:** 8 random characters from `crypto/rand`. Numeric ids are not exposed, so nobody can cancel someone else's booking by trying `1, 2, 3…`. A collision on the random code is detected and retried.
+- **Capacity check:** a booking for more guests than the room fits gets `422`
+- **Per-request timeout** (`504`), panic recovery (`500` without leaking details), graceful shutdown, structured JSON logs, security headers
 
 ## Tech stack
 
 | Part | Technology |
 |---|---|
-| API | Go 1.25+, standard library `net/http` (method + path routing from Go 1.22), `log/slog` |
-| Database | PostgreSQL 17 via `pgx/v5`, `DATERANGE` + exclusion constraint |
-| Frontend | React 19 + TypeScript, Vite |
+| API | Go 1.25+, standard library `net/http` (method + path routing from Go 1.22), `log/slog`, `crypto/rand` |
+| Database | PostgreSQL 17 via `pgx/v5`, `DATERANGE` + exclusion constraint, SQL migrations |
+| Frontend | React 19 + TypeScript, Vite, hand-written CSS (no UI library), inline SVG icons |
+| Tests | Go `testing` (table-driven, `httptest`, fuzzing, examples, `-race`), Vitest + Testing Library |
 | Run | Docker Compose (Postgres, API, nginx serving the frontend) |
-| CI | GitHub Actions: `gofmt`, `go vet`, `go test -race` against a real Postgres, frontend type-check and build |
+| CI | GitHub Actions: `gofmt`, `go vet`, `go test -race` against a real Postgres, a short fuzz run, Vitest, type-check and build |
 
 ## Quick start
 
@@ -36,25 +54,26 @@ docker compose up --build
 - Web app: http://localhost:3000
 - API: http://localhost:8080
 
-The database starts with 10 sample rooms.
+The database starts with 10 sample rooms. After pulling a new migration, recreate the database with `docker compose down -v && docker compose up --build`.
 
 ### Try the API
 
 ```bash
-# Rooms free from Dec 20 to Dec 22
-curl "localhost:8080/rooms/available?from=2026-12-20&to=2026-12-22"
+# Rooms free from Dec 20 to Dec 22 for 2 guests, suites only
+curl "localhost:8080/rooms/available?from=2026-12-20&to=2026-12-22&guests=2&type=suite"
 
-# Book room 1
+# Book room 8
 curl -X POST localhost:8080/bookings -H 'Content-Type: application/json' -d '{
-  "room_id": 1, "guest_name": "An Nguyen", "guest_email": "an@example.com",
-  "check_in": "2026-12-20", "check_out": "2026-12-22"
+  "room_id": 8, "guest_name": "An Nguyen", "guest_email": "an@example.com",
+  "guests": 2, "check_in": "2026-12-20", "check_out": "2026-12-22"
 }'
+# → 201 {"reference":"K7MPQ2XA", "room_number":"301", "total_cents":44000, "status":"confirmed", ...}
 
-# Book it again -> 409 Conflict
-# {"error":{"code":"room_unavailable","message":"This room was just booked by someone else for these dates."}}
+# Book it again → 409 {"error":{"code":"room_unavailable", ...}}
 
-# Cancel booking 1 -> 204 No Content
-curl -X DELETE localhost:8080/bookings/1
+curl localhost:8080/bookings/K7MPQ2XA                 # look it up
+curl "localhost:8080/rooms/8/calendar?from=2026-12-01&to=2027-01-01"   # busy nights, no guest details
+curl -X DELETE localhost:8080/bookings/K7MPQ2XA       # cancel → 204
 ```
 
 ## API
@@ -62,11 +81,13 @@ curl -X DELETE localhost:8080/bookings/1
 | Method | Path | Success | Errors |
 |---|---|---|---|
 | `GET` | `/healthz` | `200 {"status":"ok"}` | `503` database down |
-| `GET` | `/rooms/available?from=YYYY-MM-DD&to=YYYY-MM-DD` | `200` list of rooms | `400` |
-| `POST` | `/bookings` | `201` booking + `Location` header | `400`, `404` room not found, `409` room taken |
-| `DELETE` | `/bookings/{id}` | `204` | `400`, `404` not found or already cancelled |
+| `GET` | `/rooms/available?from&to[&guests][&type]` | `200` list of rooms | `400` |
+| `GET` | `/rooms/{id}/calendar?from&to` | `200` booked ranges (max 93 days) | `400`, `404` |
+| `POST` | `/bookings` | `201` booking + `Location` header | `400`, `404` room, `409` room taken, `422` too many guests |
+| `GET` | `/bookings/{reference}` | `200` booking | `400`, `404` |
+| `DELETE` | `/bookings/{reference}` | `204` | `400`, `404` not found or already cancelled |
 
-Errors always have the same shape: `{"error": {"code": "...", "message": "..."}}`.
+Errors always have the same shape: `{"error": {"code": "...", "message": "..."}}`. References are case-insensitive.
 
 Stays are **half-open ranges** `[check_in, check_out)`: a guest checking out on the 12th and another checking in on the 12th do not conflict.
 
@@ -91,9 +112,9 @@ CONSTRAINT no_double_booking
     WHERE (status = 'confirmed')
 ```
 
-"No two confirmed rows may have the same `room_id` **and** overlapping (`&&`) `stay` ranges." PostgreSQL checks this atomically on insert. The losing request gets error `23P01`, which the API turns into `409 Conflict`.
+"No two confirmed rows may have the same `room_id` **and** overlapping (`&&`) `stay` ranges." PostgreSQL checks this atomically on every insert, even one that bypasses the Go code (see `TestExclusionConstraint_RejectsRawSQL`). The losing request gets error `23P01`, which the API turns into `409 Conflict`.
 
-On top of that, `CreateBooking` locks the room's row (`SELECT ... FOR UPDATE`) inside a transaction. Concurrent bookings for the same room then wait in line instead of piling up on the constraint. **The concurrency test is what found this:** with 50 concurrent inserts and no row lock, PostgreSQL reported `deadlock detected` (40P01) and the test took 50 s. With the lock, the result is still 1 winner and 49 clean `409`s, in under 2 s. Bookings for *different* rooms are not blocked.
+On top of that, `CreateBooking` locks the room's row (`SELECT ... FOR UPDATE`) inside a transaction. Concurrent bookings for the same room then wait in line instead of piling up on the constraint. **The concurrency test is what found this:** with 50 concurrent inserts and no row lock, PostgreSQL reported `deadlock detected` (40P01) and the test took 50 s. With the lock, the result is still 1 winner and 49 clean `409`s, in under 2 s. Bookings for *different* rooms are not blocked (`TestConcurrentBooking_EachRoomHasOneWinner`).
 
 | Option | Why it was not chosen (alone) |
 |---|---|
@@ -104,37 +125,45 @@ On top of that, `CreateBooking` locks the room's row (`SELECT ... FOR UPDATE`) i
 
 ## Tests
 
-**47 test cases** (15 test functions, table-driven where it fits), all run with the race detector.
+**164 test cases**, all passing locally and in CI.
 
-| Group | Package | Cases | What it covers |
+| Layer | Where | Cases | What it covers |
 |---|---|---|---|
-| Domain rules | `internal/booking` | 15 | Date parsing and validation, guest fields |
-| HTTP handlers | `internal/httpapi` | 20 | Status codes and JSON for every endpoint, request timeout → 504, 50 parallel requests through the handler stack. Uses `httptest` and an in-memory fake store, no database needed |
-| Database (integration) | `internal/postgres` | 12 | Overlap rules (back-to-back stays allowed), price calculation, cancel frees dates, room search |
-| ⭐ Concurrency | `internal/postgres` | – | **50 goroutines book one room at once → exactly 1 success, 49 `ErrRoomUnavailable`, 1 row in the table** |
-| ⭐ The bug, reproduced | `internal/postgres` | – | Naive check-then-insert on a table without the constraint → **50 of 50** requests double-book |
+| Domain rules | `backend/internal/booking` | 53 | Date and filter parsing, overlap rules, guest validation, reference generation and format, **fuzz test** (`FuzzParseStay`), runnable **examples** |
+| HTTP handlers | `backend/internal/httpapi` | 46 | Every endpoint and status code, routing (405/404), security headers, **panic recovery**, **request timeout → 504**, 50 parallel requests. Uses `httptest` and an in-memory fake store, no database |
+| Database (integration) | `backend/internal/postgres` | 23 | Overlap rules, capacity, price, search filters, calendar, cancel, reference **collision retry**, the constraint rejecting **raw SQL**, and the concurrency tests below |
+| Frontend | `frontend/src` | 42 | Date/price helpers, API client errors, search bar validation, calendar, cancel confirmation, and full flows (search, sort, filter, book, lost race, cancel, look up) against a fake API |
 
-Sample output:
+The headline tests, from the CI log:
 
 ```
 store_test.go: 50 concurrent requests: 1 succeeded, 49 rejected with ErrRoomUnavailable
---- PASS: TestConcurrentBooking_OnlyOneWins (1.72s)
+--- PASS: TestConcurrentBooking_OnlyOneWins
+--- PASS: TestConcurrentBooking_EachRoomHasOneWinner     (45 goroutines, 3 rooms → 3 winners)
 store_test.go: naive check-then-insert: 50 of 50 concurrent requests booked the SAME room for the SAME dates
---- PASS: TestNaiveCheckThenInsert_AllowsDoubleBooking (1.59s)
+--- PASS: TestNaiveCheckThenInsert_AllowsDoubleBooking
 ```
+
+Bugs the tests caught while building:
+- **Deadlocks under load** (Postgres `40P01`), fixed with the per-room row lock (see above).
+- **A page crash**: clearing the check-in date field (an empty string) crashed the date maths. Found by a component test; fixed in `SearchBar`.
 
 ### Run the tests
 
 ```bash
-cd backend
+# Backend unit + handler tests (no database needed; integration tests are skipped)
+cd backend && go test -race ./...
 
-# Unit and handler tests (no database needed; integration tests are skipped)
-go test -race ./...
-
-# Everything, including integration tests (uses the separate booking_test database)
+# Backend, everything (uses the separate booking_test database)
 docker compose up -d db
-TEST_DATABASE_URL='postgres://booking:booking@localhost:5433/booking_test?sslmode=disable' \
+cd backend && TEST_DATABASE_URL='postgres://booking:booking@localhost:5433/booking_test?sslmode=disable' \
   go test -race -count=1 -v ./...
+
+# Fuzz the date parser for a minute
+cd backend && go test -run='^$' -fuzz=FuzzParseStay -fuzztime=60s ./internal/booking/
+
+# Frontend
+cd frontend && npm install && npm test
 ```
 
 ## Project structure
@@ -142,12 +171,16 @@ TEST_DATABASE_URL='postgres://booking:booking@localhost:5433/booking_test?sslmod
 ```
 backend/
   cmd/api/main.go          config, DB pool, HTTP server, graceful shutdown
-  internal/booking/        domain types, sentinel errors, validation (no HTTP, no SQL)
+  internal/booking/        domain: types, sentinel errors, validation, references (no HTTP, no SQL)
   internal/httpapi/        routes, handlers, middleware, Store interface
   internal/postgres/       Store implementation with pgx
-  migrations/              schema with the exclusion constraint
+  migrations/              001 schema + exclusion constraint, 002 references/guests/amenities
   seed/                    sample rooms
-frontend/                  React + TypeScript (Vite), nginx config
+frontend/
+  src/api.ts               typed API client
+  src/components/          SearchBar, RoomCard, AvailabilityCalendar, BookingDialog, BookingTicket, ManageBooking, Toasts
+  src/lib/                 date, money and storage helpers
+  src/test/fakeApi.ts      in-memory fake of the Go API for UI tests
 .github/workflows/ci.yml   CI pipeline
 LEARNING.md                the Go concepts used here, explained
 ```
@@ -162,7 +195,8 @@ cd frontend && npm install && npm run dev   # http://localhost:5173, proxies /ap
 
 ## Out of scope / future work
 
-- Authentication: anyone can cancel any booking by id
-- Payments, room photos, hotel/room management
-- A "get my bookings" endpoint (the page keeps your bookings in `localStorage`)
+- Accounts and login (the booking reference is the only credential), payments
+- Emails with the booking confirmation
+- Admin screens to manage rooms and prices
+- Rate limiting on reference lookups
 - Timezones: "today" is computed in UTC
